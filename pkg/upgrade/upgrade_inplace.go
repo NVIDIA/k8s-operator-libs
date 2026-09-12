@@ -208,6 +208,14 @@ func (m *InplaceNodeStateManagerImpl) ProcessUncordonRequiredNodes(
 				err, "Failed to change node upgrade state", "state", UpgradeStateDone)
 			return err
 		}
+		// Uncordon records a cordon taken over mid-upgrade; it is no longer needed once the upgrade is done.
+		if _, ok := nodeState.Node.Annotations[GetUpgradeInitialStateAnnotationKey()]; ok {
+			err = m.NodeUpgradeStateProvider.ChangeNodeUpgradeAnnotation(ctx, nodeState.Node,
+				GetUpgradeInitialStateAnnotationKey(), nullString)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

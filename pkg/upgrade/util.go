@@ -142,6 +142,12 @@ func GetUpgradeInitialStateAnnotationKey() string {
 	return fmt.Sprintf(UpgradeInitialStateAnnotationKeyFmt, DriverName)
 }
 
+// GetUpgradeControllerCordonClaimAnnotationKey returns the key for annotation used by the upgrade controller to
+// claim ownership of a node cordon
+func GetUpgradeControllerCordonClaimAnnotationKey() string {
+	return fmt.Sprintf(UpgradeControllerCordonClaimAnnotationKeyFmt, DriverName)
+}
+
 // GetWaitForPodCompletionStartTimeAnnotationKey returns the key for annotation used to track start time for waiting on
 // pod/job completions
 func GetWaitForPodCompletionStartTimeAnnotationKey() string {
