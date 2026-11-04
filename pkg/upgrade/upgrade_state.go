@@ -214,6 +214,8 @@ func (m *ClusterUpgradeStateManagerImpl) ApplyState(ctx context.Context,
 		return nil
 	}
 
+	m.maxParallelUpgrades = upgradePolicy.MaxParallelUpgrades
+
 	m.logNodeStates(currentState)
 
 	// Determine the object to log this event
