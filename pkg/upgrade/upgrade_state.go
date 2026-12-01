@@ -19,6 +19,7 @@ package upgrade
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -174,6 +175,10 @@ func (m *ClusterUpgradeStateManagerImpl) BuildState(ctx context.Context, namespa
 			return nil, err
 		}
 		nodeStateLabel := nodeState.Node.Labels[upgradeStateLabel]
+		if nodeStateLabel == UpgradeStateUpgradeRequired || nodeStateLabel == UpgradeStatePodRestartRequired {
+			nodeState.DriverPodBlockedReason = driverPodBlockedReason(m.Log, nodeState.Node,
+				daemonSetsSelectingNode(nodeState.Node, daemonSets))
+		}
 		upgradeState.NodeStates[nodeStateLabel] = append(
 			upgradeState.NodeStates[nodeStateLabel], nodeState)
 	}
@@ -256,12 +261,15 @@ func (m *ClusterUpgradeStateManagerImpl) addNodesWithoutDriverPod(ctx context.Co
 			m.Log.V(consts.LogLevelDebug).Info("No driver DaemonSet selects the node, skipping", "node", node.Name)
 			continue
 		}
-		nodeState := &NodeUpgradeState{Node: node}
+		nodeState := &NodeUpgradeState{
+			Node:                   node,
+			DriverPodBlockedReason: driverPodBlockedReason(m.Log, node, selecting),
+		}
 		if len(selecting) == 1 {
 			nodeState.DriverDaemonSet = selecting[0]
 		}
 		m.Log.V(consts.LogLevelInfo).Info("Node has no driver pod", "node", node.Name,
-			"state", UpgradeStatePodRestartRequired)
+			"state", UpgradeStatePodRestartRequired, "blockedReason", nodeState.DriverPodBlockedReason)
 		upgradeState.NodeStates[UpgradeStatePodRestartRequired] = append(
 			upgradeState.NodeStates[UpgradeStatePodRestartRequired], nodeState)
 	}
@@ -279,6 +287,65 @@ func daemonSetsSelectingNode(node *corev1.Node,
 		}
 	}
 	return selecting
+}
+
+// daemonSetDefaultTolerations are the tolerations that the DaemonSet controller adds to every pod it creates.
+// The list is a copy of AddOrUpdateDaemonPodTolerations in k8s.io/kubernetes
+// pkg/controller/daemon/util/daemonset_util.go. The controller adds the network-unavailable
+// toleration only to pods with hostNetwork; see daemonSetPodTolerations.
+var daemonSetDefaultTolerations = []corev1.Toleration{
+	{Key: corev1.TaintNodeNotReady, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+	{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+	{Key: corev1.TaintNodeDiskPressure, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodeMemoryPressure, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodePIDPressure, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+	{Key: corev1.TaintNodeUnschedulable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+}
+
+// daemonSetPodTolerations returns the tolerations of a pod that the DaemonSet controller creates for ds.
+func daemonSetPodTolerations(ds *appsv1.DaemonSet) []corev1.Toleration {
+	spec := &ds.Spec.Template.Spec
+	tolerations := slices.Concat(spec.Tolerations, daemonSetDefaultTolerations)
+	if spec.HostNetwork {
+		tolerations = append(tolerations, corev1.Toleration{Key: corev1.TaintNodeNetworkUnavailable,
+			Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule})
+	}
+	return tolerations
+}
+
+// driverPodBlockedReason returns the reason none of the given DaemonSets would create a pod on the node now.
+// A DaemonSet does not create a pod on a node that has a NoSchedule or NoExecute taint that the pod does not
+// tolerate. The result is empty if one of the DaemonSets would create the pod, or if daemonSets is empty.
+// It checks only taints; the caller selects the DaemonSets that match the node.
+func driverPodBlockedReason(log logr.Logger, node *corev1.Node, daemonSets []*appsv1.DaemonSet) string {
+	reason := ""
+	for _, ds := range daemonSets {
+		taint := untoleratedTaint(log, node.Spec.Taints, daemonSetPodTolerations(ds))
+		if taint == nil {
+			return ""
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("driver DaemonSet %s does not tolerate node taint %s", ds.Name, taint.ToString())
+		}
+	}
+	return reason
+}
+
+// untoleratedTaint returns the first NoSchedule or NoExecute taint that no toleration tolerates, or nil.
+func untoleratedTaint(log logr.Logger, taints []corev1.Taint, tolerations []corev1.Toleration) *corev1.Taint {
+	for i := range taints {
+		taint := &taints[i]
+		if taint.Effect != corev1.TaintEffectNoSchedule && taint.Effect != corev1.TaintEffectNoExecute {
+			continue
+		}
+		tolerated := slices.ContainsFunc(tolerations, func(toleration corev1.Toleration) bool {
+			return toleration.ToleratesTaint(log, taint, false)
+		})
+		if !tolerated {
+			return taint
+		}
+	}
+	return nil
 }
 
 // ApplyState receives a complete cluster upgrade state and, based on upgrade policy, processes each node's state.

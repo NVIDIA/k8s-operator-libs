@@ -63,6 +63,11 @@ type NodeUpgradeState struct {
 	DriverPod       *corev1.Pod
 	DriverDaemonSet *appsv1.DaemonSet
 	NodeMaintenance client.Object
+	// DriverPodBlockedReason is the reason the driver DaemonSets that select the node would not create
+	// a driver pod on the node now, for example a NoSchedule taint that the pod does not tolerate.
+	// It is empty if one of them would create the pod, or if no driver DaemonSet selects the node.
+	// BuildState sets it only for nodes in upgrade-required and pod-restart-required.
+	DriverPodBlockedReason string
 }
 
 // IsOrphanedPod returns true if Pod is not associated to a DaemonSet
@@ -496,7 +501,7 @@ func (m *CommonUpgradeManagerImpl) ProcessPodRestartNodes(
 	for _, nodeState := range currentClusterState.NodeStates[UpgradeStatePodRestartRequired] {
 		if nodeState.DriverPod == nil {
 			m.Log.V(consts.LogLevelDebug).Info("Node has no driver pod, waiting for the DaemonSet controller to create it",
-				"node", nodeState.Node.Name)
+				"node", nodeState.Node.Name, "blockedReason", nodeState.DriverPodBlockedReason)
 			continue
 		}
 		isPodSynced, isOrphaned, err := m.podInSyncWithDS(ctx, nodeState)
@@ -509,6 +514,13 @@ func (m *CommonUpgradeManagerImpl) ProcessPodRestartNodes(
 			// To determinate terminating state we need to check for deletion timestamp which will be set
 			// once pod termination process started
 			if nodeState.DriverPod.DeletionTimestamp.IsZero() {
+				if nodeState.DriverPodBlockedReason != "" {
+					m.Log.V(consts.LogLevelInfo).Info(
+						"Not deleting the driver pod, the driver DaemonSet would not create a new one on the node",
+						"node", nodeState.Node.Name, "pod", nodeState.DriverPod.Name,
+						"reason", nodeState.DriverPodBlockedReason)
+					continue
+				}
 				pods = append(pods, nodeState.DriverPod)
 			}
 		} else {
@@ -772,9 +784,17 @@ func (m *CommonUpgradeManagerImpl) GetTotalManagedNodes(
 func (m *CommonUpgradeManagerImpl) GetUpgradesInProgress(
 	currentState *ClusterUpgradeState) int {
 	totalNodes := m.GetTotalManagedNodes(currentState)
-	return totalNodes - (len(currentState.NodeStates[UpgradeStateUnknown]) +
+	inProgress := totalNodes - (len(currentState.NodeStates[UpgradeStateUnknown]) +
 		len(currentState.NodeStates[UpgradeStateDone]) +
 		len(currentState.NodeStates[UpgradeStateUpgradeRequired]))
+	// A node in pod-restart-required with a blocked driver pod waits until someone else removes the
+	// taint, so it does not use a maxParallelUpgrades place. It still counts as unavailable if cordoned.
+	for _, nodeState := range currentState.NodeStates[UpgradeStatePodRestartRequired] {
+		if nodeState.DriverPodBlockedReason != "" {
+			inProgress--
+		}
+	}
+	return inProgress
 }
 
 // GetUpgradesDone returns count of nodes on which upgrade is complete

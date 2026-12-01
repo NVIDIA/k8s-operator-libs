@@ -236,6 +236,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			dsOwner := func(ds *appsv1.DaemonSet) v1.OwnerReference {
 				return *v1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))
 			}
+			untoleratedTaint := corev1.Taint{Key: "example.com/remediation", Effect: corev1.TaintEffectNoSchedule}
 
 			BeforeEach(func() {
 				selector = map[string]string{"foo": "bar"}
@@ -267,6 +268,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
 				node := NewNode(fmt.Sprintf("node-%s", id)).
 					WithUpgradeState(upgrade.UpgradeStatePodRestartRequired).Create()
+				setNodeTaints(node)
 
 				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
 				Expect(err).NotTo(HaveOccurred())
@@ -275,6 +277,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 				Expect(nodeState.Node.Name).To(Equal(node.Name))
 				Expect(nodeState.DriverPod).To(BeNil())
 				Expect(nodeState.DriverDaemonSet.Name).To(Equal(ds.Name))
+				Expect(nodeState.DriverPodBlockedReason).To(BeEmpty())
 				Expect(stateManagerInterface.GetUpgradesInProgress(state)).To(Equal(1))
 			})
 
@@ -316,6 +319,44 @@ var _ = Describe("UpgradeStateManager tests", func() {
 				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(state.NodeStates).To(BeEmpty())
+			})
+
+			It("should block a pod-restart-required node with an untolerated NoSchedule taint", func() {
+				_ = NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(0).WithLabels(selector).Create()
+				node := NewNode(fmt.Sprintf("node-%s", id)).
+					WithUpgradeState(upgrade.UpgradeStatePodRestartRequired).Unschedulable(true).Create()
+				setNodeTaints(node, untoleratedTaint)
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired]).To(HaveLen(1))
+				nodeState := state.NodeStates[upgrade.UpgradeStatePodRestartRequired][0]
+				Expect(nodeState.DriverPod).To(BeNil())
+				Expect(nodeState.DriverPodBlockedReason).To(ContainSubstring(untoleratedTaint.Key))
+				Expect(stateManagerInterface.GetUpgradesInProgress(state)).To(Equal(0))
+				Expect(stateManager.GetCurrentUnavailableNodes(state)).To(Equal(1))
+			})
+
+			It("should set the blocked reason only for nodes in upgrade-required and pod-restart-required", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(3).WithLabels(selector).Create()
+				for _, upgradeState := range []string{upgrade.UpgradeStateUpgradeRequired,
+					upgrade.UpgradeStatePodRestartRequired, upgrade.UpgradeStateDone} {
+					node := NewNode(fmt.Sprintf("%s-%s", upgradeState, id)).WithUpgradeState(upgradeState).Create()
+					setNodeTaints(node, untoleratedTaint)
+					NewPod(node.Name, namespace.Name, node.Name).WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+				}
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[upgrade.UpgradeStateUpgradeRequired]).To(HaveLen(1))
+				Expect(state.NodeStates[upgrade.UpgradeStateUpgradeRequired][0].DriverPodBlockedReason).NotTo(BeEmpty())
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired]).To(HaveLen(1))
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired][0].DriverPod).NotTo(BeNil())
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired][0].DriverPodBlockedReason).NotTo(BeEmpty())
+				Expect(state.NodeStates[upgrade.UpgradeStateDone]).To(HaveLen(1))
+				Expect(state.NodeStates[upgrade.UpgradeStateDone][0].DriverPodBlockedReason).To(BeEmpty())
 			})
 
 			It("should keep the driver pod that is not terminating when a node has two driver pods", func() {
@@ -365,6 +406,80 @@ var _ = Describe("UpgradeStateManager tests", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(state.NodeStates[""]).To(HaveLen(1))
 				Expect(state.NodeStates[""][0].DriverPod.Name).To(Equal("pod"))
+			})
+		})
+
+		Context("with ApplyState and a tainted node", func() {
+			var (
+				selector      map[string]string
+				taintedNode   *corev1.Node
+				freeNode      *corev1.Node
+				taintedPod    *corev1.Pod
+				deletedPods   []string
+				podManagerFor func() *mocks.PodManager
+			)
+			policy := &v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: 1}
+
+			BeforeEach(func() {
+				selector = map[string]string{"foo": "bar"}
+				deletedPods = nil
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				outdatedLabels := map[string]string{
+					"foo": "bar", upgrade.PodControllerRevisionHashLabelKey: "test-hash-outdated"}
+
+				taintedNode = NewNode(fmt.Sprintf("tainted-%s", id)).
+					WithUpgradeState(upgrade.UpgradeStatePodRestartRequired).Unschedulable(true).Create()
+				setNodeTaints(taintedNode, corev1.Taint{Key: "example.com/remediation", Effect: corev1.TaintEffectNoSchedule})
+				taintedPod = NewPod("tainted-pod", namespace.Name, taintedNode.Name).WithLabels(outdatedLabels).
+					WithOwnerReference(*v1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))).Create()
+
+				freeNode = NewNode(fmt.Sprintf("free-%s", id)).
+					WithUpgradeState(upgrade.UpgradeStateUpgradeRequired).Create()
+				setNodeTaints(freeNode)
+				NewPod("free-pod", namespace.Name, freeNode.Name).WithLabels(outdatedLabels).
+					WithOwnerReference(*v1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))).Create()
+
+				podManagerFor = func() *mocks.PodManager {
+					podManagerMock := &mocks.PodManager{}
+					podManagerMock.On("SchedulePodsRestart", mock.Anything, mock.Anything).
+						Return(func(_ context.Context, pods []*corev1.Pod) error {
+							for _, pod := range pods {
+								deletedPods = append(deletedPods, pod.Name)
+							}
+							return nil
+						})
+					podManagerMock.On("GetPodControllerRevisionHash", mock.Anything).
+						Return(func(pod *corev1.Pod) string {
+							return pod.Labels[upgrade.PodControllerRevisionHashLabelKey]
+						}, func(*corev1.Pod) error { return nil })
+					podManagerMock.On("GetDaemonsetControllerRevisionHash", mock.Anything, mock.Anything).
+						Return("test-hash-12345", nil)
+					return podManagerMock
+				}
+				stateManager.PodManager = podManagerFor()
+			})
+
+			It("should not delete the blocked driver pod and should admit another node", func() {
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stateManagerInterface.ApplyState(testCtx, state, policy)).To(Succeed())
+
+				Expect(deletedPods).To(BeEmpty())
+				Expect(getNodeUpgradeState(state.NodeStates[upgrade.UpgradeStatePodRestartRequired][0].Node)).
+					To(Equal(upgrade.UpgradeStatePodRestartRequired))
+				Expect(getNodeUpgradeState(state.NodeStates[upgrade.UpgradeStateUpgradeRequired][0].Node)).
+					To(Equal(upgrade.UpgradeStateCordonRequired))
+			})
+
+			It("should delete the driver pod after the taint is removed", func() {
+				setNodeTaints(taintedNode)
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stateManagerInterface.ApplyState(testCtx, state, policy)).To(Succeed())
+
+				Expect(deletedPods).To(ConsistOf(taintedPod.Name))
 			})
 		})
 	})
@@ -531,6 +646,26 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			Expect(stateCount[upgrade.UpgradeStateUpgradeRequired]).To(Equal(2))
 			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(maxParallelUpgrades))
 		})
+		It("UpgradeStateManager should not start the upgrade on a node with a blocked driver pod", func() {
+			blockedNode := nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)
+			freeNode := nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)
+			blockedCordonedNode := nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)
+			blockedCordonedNode.Spec.Unschedulable = true
+			clusterState := upgrade.NewClusterUpgradeState()
+			// The cordoned node comes after the free node, so it is processed when no place is left.
+			// A cordoned node can start without a free place, but not when its driver pod is blocked.
+			clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{
+				{Node: blockedNode, DriverPodBlockedReason: "untolerated taint"},
+				{Node: freeNode},
+				{Node: blockedCordonedNode, DriverPodBlockedReason: "untolerated taint"},
+			}
+			policy := &v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: 1}
+
+			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
+			Expect(getNodeUpgradeState(blockedNode)).To(Equal(upgrade.UpgradeStateUpgradeRequired))
+			Expect(getNodeUpgradeState(freeNode)).To(Equal(upgrade.UpgradeStateCordonRequired))
+			Expect(getNodeUpgradeState(blockedCordonedNode)).To(Equal(upgrade.UpgradeStateUpgradeRequired))
+		})
 		It("UpgradeStateManager should not delete pods for pod-restart-required nodes without a driver pod", func() {
 			nodes := []*corev1.Node{
 				nodeWithUpgradeState(upgrade.UpgradeStatePodRestartRequired),
@@ -539,7 +674,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			clusterState := upgrade.NewClusterUpgradeState()
 			clusterState.NodeStates[upgrade.UpgradeStatePodRestartRequired] = []*upgrade.NodeUpgradeState{
 				{Node: nodes[0], DriverDaemonSet: &appsv1.DaemonSet{}},
-				{Node: nodes[1]},
+				{Node: nodes[1], DriverPodBlockedReason: "untolerated taint"},
 			}
 			podManagerMock := mocks.PodManager{}
 			podManagerMock.On("SchedulePodsRestart", mock.Anything, mock.Anything).
@@ -2186,6 +2321,14 @@ var _ = Describe("UpgradeStateManager tests", func() {
 	})
 
 })
+
+// setNodeTaints replaces the taints of a node. The API server adds node.kubernetes.io/not-ready:NoSchedule
+// to every new node, and the node lifecycle controller removes it when the node is Ready. envtest does not
+// run that controller, so tests call setNodeTaints to get the taints of a Ready node.
+func setNodeTaints(node *corev1.Node, taints ...corev1.Taint) {
+	node.Spec.Taints = taints
+	Expect(k8sClient.Update(context.TODO(), node)).To(Succeed())
+}
 
 func nodeWithUpgradeState(state string) *corev1.Node {
 	return &corev1.Node{
