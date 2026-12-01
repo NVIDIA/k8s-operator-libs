@@ -57,7 +57,9 @@ type ProcessNodeStateManager interface {
 // NodeUpgradeState contains a mapping between a node,
 // the driver POD running on them and the daemon set, controlling this pod
 type NodeUpgradeState struct {
-	Node            *corev1.Node
+	Node *corev1.Node
+	// DriverPod is nil for a node in pod-restart-required that has no driver pod, for example after
+	// the library deleted the old driver pod and before the DaemonSet controller created the new one.
 	DriverPod       *corev1.Pod
 	DriverDaemonSet *appsv1.DaemonSet
 	NodeMaintenance client.Object
@@ -492,6 +494,11 @@ func (m *CommonUpgradeManagerImpl) ProcessPodRestartNodes(
 
 	pods := make([]*corev1.Pod, 0, len(currentClusterState.NodeStates[UpgradeStatePodRestartRequired]))
 	for _, nodeState := range currentClusterState.NodeStates[UpgradeStatePodRestartRequired] {
+		if nodeState.DriverPod == nil {
+			m.Log.V(consts.LogLevelDebug).Info("Node has no driver pod, waiting for the DaemonSet controller to create it",
+				"node", nodeState.Node.Name)
+			continue
+		}
 		isPodSynced, isOrphaned, err := m.podInSyncWithDS(ctx, nodeState)
 		if err != nil {
 			m.Log.V(consts.LogLevelError).Error(err, "Failed to get daemonset template/pod revision hash")

@@ -23,7 +23,10 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -47,6 +50,7 @@ type ClusterUpgradeStateManager interface {
 	// BuildState builds a point-in-time snapshot of the driver upgrade state in the cluster.
 	// Each non-nil filter must accept a DaemonSet, or BuildState skips that DaemonSet and its pods.
 	// Filters apply only to DaemonSets. BuildState always includes pods that have no controller.
+	// BuildState also adds nodes in pod-restart-required that have no driver pod, with a nil DriverPod.
 	BuildState(ctx context.Context, namespace string,
 		driverLabels map[string]string, filters ...DaemonSetFilter) (*ClusterUpgradeState, error)
 	// ApplyState receives a complete cluster upgrade state and, based on upgrade policy, processes each node's state.
@@ -117,8 +121,8 @@ func (m *ClusterUpgradeStateManagerImpl) BuildState(ctx context.Context, namespa
 		return nil, err
 	}
 
-	// Unrelated DaemonSets may be scaling down or terminating. Exclude them before
-	// comparing desired pod counts so they cannot block the caller's upgrades.
+	// Unrelated DaemonSets may be scaling down or terminating. Exclude them and their pods
+	// so they cannot block the caller's upgrades.
 	for uid, ds := range daemonSets {
 		for _, filter := range filters {
 			if filter != nil && !filter(ds) {
@@ -145,12 +149,7 @@ func (m *ClusterUpgradeStateManagerImpl) BuildState(ctx context.Context, namespa
 	podsByOwner := m.GetPodsByDSOwner(daemonSets, podList.Items)
 	filteredPodList := []corev1.Pod{}
 	for _, ds := range daemonSets {
-		dsPods := podsByOwner[ds.UID]
-		if int(ds.Status.DesiredNumberScheduled) != len(dsPods) {
-			m.Log.V(consts.LogLevelInfo).Info("Driver DaemonSet has Unscheduled pods", "name", ds.Name)
-			return nil, fmt.Errorf("driver DaemonSet should not have Unscheduled pods")
-		}
-		filteredPodList = append(filteredPodList, dsPods...)
+		filteredPodList = append(filteredPodList, podsByOwner[ds.UID]...)
 	}
 
 	// Collect also orphaned driver pods
@@ -158,19 +157,18 @@ func (m *ClusterUpgradeStateManagerImpl) BuildState(ctx context.Context, namespa
 
 	upgradeStateLabel := GetUpgradeStateLabelKey()
 
-	for i := range filteredPodList {
-		pod := &filteredPodList[i]
+	for _, pod := range m.driverPodPerNode(filteredPodList) {
 		var ownerDaemonSet *appsv1.DaemonSet
 		owner := metav1.GetControllerOfNoCopy(pod)
 		if owner != nil {
 			ownerDaemonSet = daemonSets[owner.UID]
 		}
-		// Check if pod is already scheduled to a Node
-		if pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending {
-			m.Log.V(consts.LogLevelInfo).Info("Driver Pod has no NodeName, skipping", "pod", pod.Name)
+		nodeState, err := m.buildNodeUpgradeState(ctx, pod, ownerDaemonSet)
+		if k8serrors.IsNotFound(err) {
+			m.Log.V(consts.LogLevelInfo).Info("Node of driver pod does not exist, skipping pod",
+				"pod", pod.Name, "node", pod.Spec.NodeName)
 			continue
 		}
-		nodeState, err := m.buildNodeUpgradeState(ctx, pod, ownerDaemonSet)
 		if err != nil {
 			m.Log.V(consts.LogLevelError).Error(err, "Failed to build node upgrade state for pod", "pod", pod)
 			return nil, err
@@ -180,7 +178,107 @@ func (m *ClusterUpgradeStateManagerImpl) BuildState(ctx context.Context, namespa
 			upgradeState.NodeStates[nodeStateLabel], nodeState)
 	}
 
+	if err := m.addNodesWithoutDriverPod(ctx, &upgradeState, daemonSets); err != nil {
+		return nil, err
+	}
+
 	return &upgradeState, nil
+}
+
+// driverPodPerNode returns one driver pod for each node and skips pods that are not bound to a node.
+// If more than one driver pod is bound to a node, it keeps a pod that is not terminating,
+// and then a pod that has no controller over a pod that a DaemonSet controls.
+func (m *ClusterUpgradeStateManagerImpl) driverPodPerNode(pods []corev1.Pod) []*corev1.Pod {
+	result := make([]*corev1.Pod, 0, len(pods))
+	indexByNode := make(map[string]int, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		// Check if pod is already scheduled to a Node
+		if pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending {
+			m.Log.V(consts.LogLevelInfo).Info("Driver Pod has no NodeName, skipping", "pod", pod.Name)
+			continue
+		}
+		index, found := indexByNode[pod.Spec.NodeName]
+		if !found {
+			indexByNode[pod.Spec.NodeName] = len(result)
+			result = append(result, pod)
+			continue
+		}
+		kept, skipped := result[index], pod
+		if preferDriverPod(pod, result[index]) {
+			kept, skipped = pod, result[index]
+			result[index] = pod
+		}
+		m.Log.V(consts.LogLevelInfo).Info("Node has more than one driver pod, skipping one",
+			"node", pod.Spec.NodeName, "kept", kept.Name, "skipped", skipped.Name)
+	}
+	return result
+}
+
+// preferDriverPod returns true if candidate replaces current as the driver pod of a node.
+func preferDriverPod(candidate, current *corev1.Pod) bool {
+	candidateTerminating := candidate.DeletionTimestamp != nil
+	currentTerminating := current.DeletionTimestamp != nil
+	if candidateTerminating != currentTerminating {
+		return !candidateTerminating
+	}
+	return IsOrphanedPod(candidate) && !IsOrphanedPod(current)
+}
+
+// addNodesWithoutDriverPod adds an entry with a nil DriverPod for each node in pod-restart-required
+// that has no entry in upgradeState and that a driver DaemonSet selects.
+//
+// The library deletes driver pods only in pod-restart-required, and only after that label is visible
+// in the client. Thus a node that has no driver pod during its upgrade always has that label.
+func (m *ClusterUpgradeStateManagerImpl) addNodesWithoutDriverPod(ctx context.Context,
+	upgradeState *ClusterUpgradeState, daemonSets map[types.UID]*appsv1.DaemonSet) error {
+	nodeList := &corev1.NodeList{}
+	err := m.K8sClient.List(ctx, nodeList,
+		client.MatchingLabels{GetUpgradeStateLabelKey(): UpgradeStatePodRestartRequired})
+	if err != nil {
+		return fmt.Errorf("failed to list nodes in state %s: %w", UpgradeStatePodRestartRequired, err)
+	}
+
+	nodesWithEntry := make(map[string]bool)
+	for _, nodeStates := range upgradeState.NodeStates {
+		for _, nodeState := range nodeStates {
+			nodesWithEntry[nodeState.Node.Name] = true
+		}
+	}
+
+	for i := range nodeList.Items {
+		node := &nodeList.Items[i]
+		if nodesWithEntry[node.Name] {
+			continue
+		}
+		selecting := daemonSetsSelectingNode(node, daemonSets)
+		if len(selecting) == 0 {
+			m.Log.V(consts.LogLevelDebug).Info("No driver DaemonSet selects the node, skipping", "node", node.Name)
+			continue
+		}
+		nodeState := &NodeUpgradeState{Node: node}
+		if len(selecting) == 1 {
+			nodeState.DriverDaemonSet = selecting[0]
+		}
+		m.Log.V(consts.LogLevelInfo).Info("Node has no driver pod", "node", node.Name,
+			"state", UpgradeStatePodRestartRequired)
+		upgradeState.NodeStates[UpgradeStatePodRestartRequired] = append(
+			upgradeState.NodeStates[UpgradeStatePodRestartRequired], nodeState)
+	}
+	return nil
+}
+
+// daemonSetsSelectingNode returns the DaemonSets whose pod template nodeSelector matches the node labels.
+// It does not evaluate node affinity.
+func daemonSetsSelectingNode(node *corev1.Node,
+	daemonSets map[types.UID]*appsv1.DaemonSet) []*appsv1.DaemonSet {
+	selecting := make([]*appsv1.DaemonSet, 0, len(daemonSets))
+	for _, ds := range daemonSets {
+		if labels.SelectorFromSet(ds.Spec.Template.Spec.NodeSelector).Matches(labels.Set(node.Labels)) {
+			selecting = append(selecting, ds)
+		}
+	}
+	return selecting
 }
 
 // ApplyState receives a complete cluster upgrade state and, based on upgrade policy, processes each node's state.
@@ -384,7 +482,7 @@ func (m *ClusterUpgradeStateManagerImpl) buildNodeUpgradeState(
 	var nm client.Object
 	node, err := m.NodeUpgradeStateProvider.GetNode(ctx, pod.Spec.NodeName)
 	if err != nil {
-		return nil, fmt.Errorf("unable to get node %s: %v", pod.Spec.NodeName, err)
+		return nil, fmt.Errorf("unable to get node %s: %w", pod.Spec.NodeName, err)
 	}
 
 	if m.opts.Requestor.UseMaintenanceOperator {

@@ -199,9 +199,10 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			Expect(upgradeState.NodeStates[""][0].IsOrphanedPod()).To(BeTrue())
 		})
 
-		It("should filter DaemonSets before validation while preserving orphaned pods", func() {
+		It("should filter DaemonSets while preserving orphaned pods", func() {
 			selector := map[string]string{"foo": "bar"}
 			node := createNode(fmt.Sprintf("node-%s", id))
+			orphanNode := createNode(fmt.Sprintf("orphan-node-%s", id))
 			selected := NewDaemonSet("selected", namespace.Name, selector).
 				WithDesiredNumberScheduled(1).WithLabels(selector).Create()
 			// A scaling-down DaemonSet can still have a pod after its desired count reaches zero.
@@ -211,7 +212,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 				NewPod(ds.Name, namespace.Name, node.Name).WithLabels(selector).
 					WithOwnerReference(*v1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))).Create()
 			}
-			NewPod("orphan", namespace.Name, node.Name).WithLabels(selector).Create()
+			NewPod("orphan", namespace.Name, orphanNode.Name).WithLabels(selector).Create()
 			keepSelected := func(ds *appsv1.DaemonSet) bool { return ds.UID == selected.UID }
 
 			state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector, nil, keepSelected)
@@ -222,23 +223,149 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			}
 			Expect(pods).To(ConsistOf("selected", "orphan"))
 
-			// Filtering is per call: omitted and nil filters still validate every matching DaemonSet.
-			_, err = stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
-			Expect(err).To(MatchError("driver DaemonSet should not have Unscheduled pods"))
-			_, err = stateManagerInterface.BuildState(testCtx, namespace.Name, selector, nil)
-			Expect(err).To(MatchError("driver DaemonSet should not have Unscheduled pods"))
-
 			state, err = stateManagerInterface.BuildState(testCtx, namespace.Name, selector,
 				keepSelected, func(*appsv1.DaemonSet) bool { return false })
 			Expect(err).NotTo(HaveOccurred())
 			Expect(state.NodeStates[""]).To(HaveLen(1))
 			Expect(state.NodeStates[""][0].DriverPod.Name).To(Equal("orphan"))
+		})
 
-			// Selected DaemonSets must still pass the existing pod-count check.
-			selected.Status.DesiredNumberScheduled = 2
-			Expect(k8sClient.Status().Update(testCtx, selected)).To(Succeed())
-			_, err = stateManagerInterface.BuildState(testCtx, namespace.Name, selector, keepSelected)
-			Expect(err).To(MatchError("driver DaemonSet should not have Unscheduled pods"))
+		Context("with driver pods missing or extra", func() {
+			var selector map[string]string
+
+			dsOwner := func(ds *appsv1.DaemonSet) v1.OwnerReference {
+				return *v1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))
+			}
+
+			BeforeEach(func() {
+				selector = map[string]string{"foo": "bar"}
+			})
+
+			It("should not fail when the desired pod count differs from the number of driver pods", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				for _, name := range []string{"node1", "node2"} {
+					node := createNode(fmt.Sprintf("%s-%s", name, id))
+					NewPod(node.Name, namespace.Name, node.Name).WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+				}
+
+				// The DaemonSet has more pods than desired, for example while a tainted node keeps its pod.
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[""]).To(HaveLen(2))
+
+				// The DaemonSet has fewer pods than desired, for example while the controller creates a pod.
+				ds.Status.DesiredNumberScheduled = 3
+				Expect(k8sClient.Status().Update(testCtx, ds)).To(Succeed())
+				state, err = stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[""]).To(HaveLen(2))
+			})
+
+			It("should add a pod-restart-required node that has no driver pod", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				node := NewNode(fmt.Sprintf("node-%s", id)).
+					WithUpgradeState(upgrade.UpgradeStatePodRestartRequired).Create()
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired]).To(HaveLen(1))
+				nodeState := state.NodeStates[upgrade.UpgradeStatePodRestartRequired][0]
+				Expect(nodeState.Node.Name).To(Equal(node.Name))
+				Expect(nodeState.DriverPod).To(BeNil())
+				Expect(nodeState.DriverDaemonSet.Name).To(Equal(ds.Name))
+				Expect(stateManagerInterface.GetUpgradesInProgress(state)).To(Equal(1))
+			})
+
+			It("should add one entry for a pod-restart-required node that has no driver pod "+
+				"when the new driver pod is not bound yet", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				_ = NewNode(fmt.Sprintf("node-%s", id)).
+					WithUpgradeState(upgrade.UpgradeStatePodRestartRequired).Create()
+				pod := NewPod(fmt.Sprintf("pod-%s", id), namespace.Name, "").
+					WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+				pod.Status.Phase = corev1.PodPending
+				Expect(updatePodStatus(pod)).To(Succeed())
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired]).To(HaveLen(1))
+				Expect(state.NodeStates[upgrade.UpgradeStatePodRestartRequired][0].DriverPod).To(BeNil())
+			})
+
+			It("should not add a pod-restart-required node that no driver DaemonSet selects", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(0).WithLabels(selector)
+				ds.Spec.Template.Spec.NodeSelector = map[string]string{"example.com/gpu": "true"}
+				ds.Create()
+				_ = NewNode(fmt.Sprintf("node-%s", id)).
+					WithUpgradeState(upgrade.UpgradeStatePodRestartRequired).Create()
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates).To(BeEmpty())
+			})
+
+			It("should not add a node in another state that has no driver pod", func() {
+				_ = NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				_ = NewNode(fmt.Sprintf("node-%s", id)).WithUpgradeState(upgrade.UpgradeStateDone).Create()
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates).To(BeEmpty())
+			})
+
+			It("should keep the driver pod that is not terminating when a node has two driver pods", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				node := createNode(fmt.Sprintf("node-%s", id))
+				terminating := NewPod("terminating", namespace.Name, node.Name).
+					WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+				// envtest runs no kubelet, so a graceful delete keeps the bound pod with a deletion timestamp.
+				// The deferred delete with a zero grace period removes it before the AfterEach cleanup.
+				Expect(k8sClient.Delete(testCtx, terminating, client.GracePeriodSeconds(60))).To(Succeed())
+				defer func() { _ = k8sClient.Delete(testCtx, terminating, client.GracePeriodSeconds(0)) }()
+				Expect(k8sClient.Get(testCtx, client.ObjectKeyFromObject(terminating), terminating)).To(Succeed())
+				Expect(terminating.DeletionTimestamp).NotTo(BeNil())
+				NewPod("running", namespace.Name, node.Name).WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[""]).To(HaveLen(1))
+				Expect(state.NodeStates[""][0].DriverPod.Name).To(Equal("running"))
+			})
+
+			It("should keep the orphaned driver pod when a node also has a DaemonSet driver pod", func() {
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				node := createNode(fmt.Sprintf("node-%s", id))
+				NewPod("daemonset-pod", namespace.Name, node.Name).WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+				NewPod("orphan", namespace.Name, node.Name).WithLabels(selector).Create()
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[""]).To(HaveLen(1))
+				Expect(state.NodeStates[""][0].DriverPod.Name).To(Equal("orphan"))
+				Expect(state.NodeStates[""][0].IsOrphanedPod()).To(BeTrue())
+			})
+
+			It("should skip a driver pod whose node does not exist", func() {
+				stateManager.NodeUpgradeStateProvider = upgrade.NewNodeUpgradeStateProvider(k8sClient, log, eventRecorder)
+				ds := NewDaemonSet(fmt.Sprintf("ds-%s", id), namespace.Name, selector).
+					WithDesiredNumberScheduled(1).WithLabels(selector).Create()
+				node := createNode(fmt.Sprintf("node-%s", id))
+				NewPod("pod", namespace.Name, node.Name).WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+				NewPod("pod-on-deleted-node", namespace.Name, fmt.Sprintf("deleted-node-%s", id)).
+					WithLabels(selector).WithOwnerReference(dsOwner(ds)).Create()
+
+				state, err := stateManagerInterface.BuildState(testCtx, namespace.Name, selector)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(state.NodeStates[""]).To(HaveLen(1))
+				Expect(state.NodeStates[""][0].DriverPod.Name).To(Equal("pod"))
+			})
 		})
 	})
 
@@ -403,6 +530,31 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			}
 			Expect(stateCount[upgrade.UpgradeStateUpgradeRequired]).To(Equal(2))
 			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(maxParallelUpgrades))
+		})
+		It("UpgradeStateManager should not delete pods for pod-restart-required nodes without a driver pod", func() {
+			nodes := []*corev1.Node{
+				nodeWithUpgradeState(upgrade.UpgradeStatePodRestartRequired),
+				nodeWithUpgradeState(upgrade.UpgradeStatePodRestartRequired),
+			}
+			clusterState := upgrade.NewClusterUpgradeState()
+			clusterState.NodeStates[upgrade.UpgradeStatePodRestartRequired] = []*upgrade.NodeUpgradeState{
+				{Node: nodes[0], DriverDaemonSet: &appsv1.DaemonSet{}},
+				{Node: nodes[1]},
+			}
+			podManagerMock := mocks.PodManager{}
+			podManagerMock.On("SchedulePodsRestart", mock.Anything, mock.Anything).
+				Return(func(_ context.Context, pods []*corev1.Pod) error {
+					Expect(pods).To(BeEmpty())
+					return nil
+				})
+			stateManager.PodManager = &podManagerMock
+
+			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState,
+				&v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true})).To(Succeed())
+			for _, node := range nodes {
+				Expect(getNodeUpgradeState(node)).To(Equal(upgrade.UpgradeStatePodRestartRequired))
+			}
+			podManagerMock.AssertCalled(GinkgoT(), "SchedulePodsRestart", mock.Anything, mock.Anything)
 		})
 		When("a RestartOnlyPredicate is registered", func() {
 			var (
