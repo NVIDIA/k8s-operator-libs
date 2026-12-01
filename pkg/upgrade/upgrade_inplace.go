@@ -86,6 +86,12 @@ func (m *InplaceNodeStateManagerImpl) ProcessUpgradeRequiredNodes(
 			m.Log.V(consts.LogLevelInfo).Info("Node is marked for skipping upgrades", "node", nodeState.Node.Name)
 			continue
 		}
+		if nodeState.DriverPodBlockedReason != "" {
+			m.Log.V(consts.LogLevelDebug).Info(
+				"Not starting the upgrade, the driver DaemonSet would not create a new driver pod on the node",
+				"node", nodeState.Node.Name, "reason", nodeState.DriverPodBlockedReason)
+			continue
+		}
 
 		if upgradesAvailable <= 0 {
 			// when no new node upgrades are available, progess with manually cordoned nodes
