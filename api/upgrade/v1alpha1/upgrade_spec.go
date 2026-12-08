@@ -30,12 +30,13 @@ type DriverUpgradePolicySpec struct {
 	// +optional
 	// +kubebuilder:default:=false
 	AutoUpgrade bool `json:"autoUpgrade,omitempty"`
-	// MaxParallelUpgrades indicates how many nodes can be upgraded in parallel
-	// 0 means no limit, all nodes will be upgraded in parallel
+	// MaxParallelUpgrades indicates how many nodes can be upgraded in parallel.
+	// Value can be an absolute number (ex: 5) or a percentage of managed nodes (ex: 30%).
+	// Absolute number is calculated from percentage by rounding up.
+	// 0 or 0% means no limit, all nodes will be upgraded in parallel.
 	// +optional
 	// +kubebuilder:default:=1
-	// +kubebuilder:validation:Minimum:=0
-	MaxParallelUpgrades int `json:"maxParallelUpgrades,omitempty"`
+	MaxParallelUpgrades *intstr.IntOrString `json:"maxParallelUpgrades,omitempty"`
 	// MaxUnavailable is the maximum number of nodes with the driver installed, that can be unavailable during the upgrade.
 	// Value can be an absolute number (ex: 5) or a percentage of total nodes at the start of upgrade (ex: 10%).
 	// Absolute number is calculated from percentage by rounding up.
