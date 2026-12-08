@@ -778,6 +778,16 @@ func (m *CommonUpgradeManagerImpl) GetTotalManagedNodes(
 	return totalNodes
 }
 
+// GetTotalNodesForPercentage returns the node count a percentage limit is resolved against.
+// GetTotalManagedNodes leaves out nodes waiting for maintenance, so resolving a percentage
+// against it would shrink the budget while most nodes are in maintenance.
+func (m *CommonUpgradeManagerImpl) GetTotalNodesForPercentage(
+	currentState *ClusterUpgradeState) int {
+	return m.GetTotalManagedNodes(currentState) +
+		len(currentState.NodeStates[UpgradeStateNodeMaintenanceRequired]) +
+		len(currentState.NodeStates[UpgradeStatePostMaintenanceRequired])
+}
+
 // GetUpgradesInProgress returns count of nodes on which upgrade is in progress
 func (m *CommonUpgradeManagerImpl) GetUpgradesInProgress(
 	currentState *ClusterUpgradeState) int {

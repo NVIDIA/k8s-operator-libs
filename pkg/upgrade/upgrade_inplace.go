@@ -60,7 +60,7 @@ func (m *InplaceNodeStateManagerImpl) ProcessUpgradeRequiredNodes(
 			return err
 		}
 	}
-	maxParallelUpgrades, err := GetMaxParallelUpgrades(upgradePolicy, totalNodes)
+	maxParallelUpgrades, err := GetMaxParallelUpgrades(upgradePolicy, m.GetTotalNodesForPercentage(currentClusterState))
 	if err != nil {
 		m.Log.V(consts.LogLevelError).Error(err, "Failed to compute maxParallelUpgrades from the current total nodes")
 		return err

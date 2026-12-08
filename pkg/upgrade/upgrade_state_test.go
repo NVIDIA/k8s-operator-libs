@@ -431,6 +431,33 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			Expect(stateCount[upgrade.UpgradeStateUpgradeRequired]).To(Equal(3))
 			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(2))
 		})
+		It("UpgradeStateManager should resolve a percentage against nodes waiting for maintenance", func() {
+			clusterState := upgrade.NewClusterUpgradeState()
+			nodeStates := []*upgrade.NodeUpgradeState{
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+			}
+			clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = nodeStates
+			for i := 0; i < 4; i++ {
+				clusterState.NodeStates[upgrade.UpgradeStateNodeMaintenanceRequired] = append(
+					clusterState.NodeStates[upgrade.UpgradeStateNodeMaintenanceRequired],
+					&upgrade.NodeUpgradeState{Node: nodeWithUpgradeState(upgrade.UpgradeStateNodeMaintenanceRequired)})
+			}
+
+			// 50% of the 6 managed nodes rounds up to 3, which covers both nodes waiting for an upgrade.
+			// Counting only the states the upgrade flow passes through would give 50% of 2, so one node.
+			policy := &v1alpha1.DriverUpgradePolicySpec{
+				AutoUpgrade:         true,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.String, StrVal: "50%"},
+			}
+
+			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
+			stateCount := make(map[string]int)
+			for i := range nodeStates {
+				stateCount[getNodeUpgradeState(nodeStates[i].Node)]++
+			}
+			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(2))
+		})
 		It("UpgradeStateManager should fail on an invalid maxParallelUpgrades", func() {
 			clusterState := upgrade.NewClusterUpgradeState()
 			clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{
