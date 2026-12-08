@@ -209,3 +209,19 @@ func TestGetMaxParallelUpgrades(t *testing.T) {
 func ptrTo[T any](v T) *T {
 	return &v
 }
+
+func TestGetTotalNodesForPercentage(t *testing.T) {
+	state := NewClusterUpgradeState()
+	state.NodeStates[UpgradeStateUpgradeRequired] = []*NodeUpgradeState{{}, {}}
+	state.NodeStates[UpgradeStateDone] = []*NodeUpgradeState{{}}
+	state.NodeStates[UpgradeStateNodeMaintenanceRequired] = []*NodeUpgradeState{{}, {}, {}}
+	state.NodeStates[UpgradeStatePostMaintenanceRequired] = []*NodeUpgradeState{{}}
+
+	m := &CommonUpgradeManagerImpl{}
+	if got, want := m.GetTotalManagedNodes(&state), 3; got != want {
+		t.Fatalf("GetTotalManagedNodes() = %d, want %d", got, want)
+	}
+	if got, want := m.GetTotalNodesForPercentage(&state), 7; got != want {
+		t.Fatalf("GetTotalNodesForPercentage() = %d, want %d", got, want)
+	}
+}
