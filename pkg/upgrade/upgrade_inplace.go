@@ -60,11 +60,15 @@ func (m *InplaceNodeStateManagerImpl) ProcessUpgradeRequiredNodes(
 			return err
 		}
 	}
-	upgradesAvailable := m.GetUpgradesAvailable(currentClusterState, upgradePolicy.MaxParallelUpgrades,
-		maxUnavailable)
+	maxParallelUpgrades, err := GetMaxParallelUpgrades(upgradePolicy, totalNodes)
+	if err != nil {
+		m.Log.V(consts.LogLevelError).Error(err, "Failed to compute maxParallelUpgrades from the current total nodes")
+		return err
+	}
+	upgradesAvailable := m.GetUpgradesAvailable(currentClusterState, maxParallelUpgrades, maxUnavailable)
 	m.Log.V(consts.LogLevelInfo).Info("Upgrades in progress",
 		"currently in progress", upgradesInProgress,
-		"max parallel upgrades", upgradePolicy.MaxParallelUpgrades,
+		"max parallel upgrades", maxParallelUpgrades,
 		"upgrade slots available", upgradesAvailable,
 		"currently unavailable nodes", currentUnavailableNodes,
 		"total number of nodes", totalNodes,

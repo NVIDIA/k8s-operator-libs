@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -790,6 +791,22 @@ func (m *CommonUpgradeManagerImpl) GetUpgradesInProgress(
 func (m *CommonUpgradeManagerImpl) GetUpgradesDone(
 	currentState *ClusterUpgradeState) int {
 	return len(currentState.NodeStates[UpgradeStateDone])
+}
+
+// GetMaxParallelUpgrades resolves MaxParallelUpgrades of the policy against the number of managed nodes.
+// Percentages round up, so a non-zero percentage never collapses into 0, which means unlimited.
+func GetMaxParallelUpgrades(policy *v1alpha1.DriverUpgradePolicySpec, totalNodes int) (int, error) {
+	if policy == nil || policy.MaxParallelUpgrades == nil {
+		return 0, nil
+	}
+	maxParallelUpgrades, err := intstr.GetScaledValueFromIntOrPercent(policy.MaxParallelUpgrades, totalNodes, true)
+	if err != nil {
+		return 0, fmt.Errorf("invalid maxParallelUpgrades %q: %w", policy.MaxParallelUpgrades.String(), err)
+	}
+	if maxParallelUpgrades < 0 {
+		return 0, fmt.Errorf("maxParallelUpgrades must not be negative, got %q", policy.MaxParallelUpgrades.String())
+	}
+	return maxParallelUpgrades, nil
 }
 
 // GetUpgradesAvailable returns count of nodes on which upgrade can be done
