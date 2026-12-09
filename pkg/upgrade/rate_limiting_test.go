@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 type recordingPodManager struct {
@@ -204,5 +205,59 @@ func TestProcessPodRestartNodesKeepsSlotUntilReplacementReady(t *testing.T) {
 	want := []string{"driver-pod-node-b"}
 	if got := scheduledNames(podManager.scheduled); !slices.Equal(got, want) {
 		t.Fatalf("scheduled pods %v, want %v", got, want)
+	}
+}
+
+func TestProcessPodRestartNodesKeepsSlotWhileReplacementIsUnscheduled(t *testing.T) {
+	manager, podManager := newPodRestartManager(t, 1)
+	podManager.daemonsetRevision = "new"
+
+	// node-a's driver pod was deleted and its replacement has no node yet, so node-a
+	// is missing from the snapshot.
+	state := NewClusterUpgradeState()
+	state.unscheduledDriverPods = 1
+	state.NodeStates[UpgradeStatePodRestartRequired] = []*NodeUpgradeState{
+		newManagedNodeState("node-b", "old", true),
+	}
+
+	if err := manager.ProcessPodRestartNodes(context.Background(), &state); err != nil {
+		t.Fatalf("ProcessPodRestartNodes() error = %v", err)
+	}
+	if got := len(podManager.scheduled); got != 0 {
+		t.Fatalf("scheduled %d pod deletions while the replacement waits for a node, want 0", got)
+	}
+}
+
+func TestBuildStateCountsUnscheduledDriverPods(t *testing.T) {
+	const namespace = "gpu-operator"
+	labels := map[string]string{"app": "nvidia-driver"}
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvidia-driver", Namespace: namespace, UID: "ds-uid", Labels: labels},
+		Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 1},
+	}
+	replacement := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "nvidia-driver-replacement",
+			Namespace:       namespace,
+			Labels:          labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	orphan := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "orphan", Namespace: namespace, Labels: labels},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	manager := &ClusterUpgradeStateManagerImpl{CommonUpgradeManagerImpl: &CommonUpgradeManagerImpl{
+		Log:       logr.Discard(),
+		K8sClient: fake.NewClientBuilder().WithScheme(Scheme).WithObjects(ds, replacement, orphan).Build(),
+	}}
+
+	state, err := manager.BuildState(context.Background(), namespace, labels)
+	if err != nil {
+		t.Fatalf("BuildState() error = %v", err)
+	}
+	if state.unscheduledDriverPods != 1 {
+		t.Fatalf("unscheduledDriverPods = %d, want 1", state.unscheduledDriverPods)
 	}
 }

@@ -74,6 +74,9 @@ type ClusterUpgradeState struct {
 	NodeStates map[string][]*NodeUpgradeState
 	// revisionHashes holds the DaemonSet revision hashes read while this state is applied.
 	revisionHashes map[types.UID]string
+	// unscheduledDriverPods counts DaemonSet driver pods that wait for a node. They have no
+	// NodeUpgradeState, but a replacement among them still holds an upgrade slot.
+	unscheduledDriverPods int
 }
 
 // NewClusterUpgradeState creates an empty ClusterUpgradeState object
@@ -543,11 +546,11 @@ func restartInProgress(status podRestartStatus) bool {
 // A slot stays taken from the deletion until the replacement reports every container
 // ready, so consecutive passes cannot exceed maxParallelUpgrades concurrent restarts.
 // A negative value means unlimited.
-func (m *CommonUpgradeManagerImpl) deletionSlots(statuses []podRestartStatus) int {
+func (m *CommonUpgradeManagerImpl) deletionSlots(state *ClusterUpgradeState, statuses []podRestartStatus) int {
 	if m.maxParallelUpgrades <= 0 {
 		return -1
 	}
-	restarting := 0
+	restarting := state.unscheduledDriverPods
 	for _, status := range statuses {
 		if restartInProgress(status) {
 			restarting++
@@ -575,7 +578,7 @@ func (m *CommonUpgradeManagerImpl) ProcessPodRestartNodes(
 		})
 	}
 
-	slots := m.deletionSlots(statuses)
+	slots := m.deletionSlots(currentClusterState, statuses)
 	m.Log.V(consts.LogLevelInfo).Info("ProcessPodRestartNodes",
 		"nodesInState", len(statuses),
 		"deletionSlots", slots,
