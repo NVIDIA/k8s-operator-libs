@@ -809,14 +809,15 @@ func GetMaxParallelUpgrades(policy *v1alpha1.DriverUpgradePolicySpec, totalNodes
 	if policy == nil || policy.MaxParallelUpgrades == nil {
 		return 0, nil
 	}
-	maxParallelUpgrades, err := intstr.GetScaledValueFromIntOrPercent(policy.MaxParallelUpgrades, totalNodes, true)
+	// Check the sign on the unscaled value: rounding up turns a small negative percentage into 0, i.e. unlimited.
+	rawValue, err := intstr.GetScaledValueFromIntOrPercent(policy.MaxParallelUpgrades, 100, false)
 	if err != nil {
 		return 0, fmt.Errorf("invalid maxParallelUpgrades %q: %w", policy.MaxParallelUpgrades.String(), err)
 	}
-	if maxParallelUpgrades < 0 {
+	if rawValue < 0 {
 		return 0, fmt.Errorf("maxParallelUpgrades must not be negative, got %q", policy.MaxParallelUpgrades.String())
 	}
-	return maxParallelUpgrades, nil
+	return intstr.GetScaledValueFromIntOrPercent(policy.MaxParallelUpgrades, totalNodes, true)
 }
 
 // GetUpgradesAvailable returns count of nodes on which upgrade can be done
