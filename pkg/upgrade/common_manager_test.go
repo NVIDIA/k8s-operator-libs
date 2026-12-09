@@ -191,6 +191,9 @@ func TestGetMaxParallelUpgrades(t *testing.T) {
 		{name: "string without percent sign", value: ptrTo(intstr.FromString("5")), totalNodes: 10, wantErr: true},
 		{name: "malformed percentage", value: ptrTo(intstr.FromString("abc%")), totalNodes: 10, wantErr: true},
 		{name: "negative number", value: ptrTo(intstr.FromInt32(-1)), totalNodes: 10, wantErr: true},
+		{name: "negative percentage", value: ptrTo(intstr.FromString("-50%")), totalNodes: 10, wantErr: true},
+		{name: "small negative percentage on a small cluster", value: ptrTo(intstr.FromString("-1%")), totalNodes: 2,
+			wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
