@@ -3,7 +3,7 @@ module github.com/NVIDIA/k8s-operator-libs
 go 1.26.0
 
 require (
-	github.com/Mellanox/maintenance-operator/api v0.3.0
+	github.com/Mellanox/maintenance-operator/api v0.4.0
 	github.com/go-logr/logr v1.4.4
 	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
