@@ -412,7 +412,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade: true,
 				// Unlimited upgrades
-				MaxParallelUpgrades: 0,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: 0},
 			}
 
 			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
@@ -441,7 +441,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade:         true,
-				MaxParallelUpgrades: maxParallelUpgrades,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: maxParallelUpgrades},
 			}
 
 			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
@@ -452,6 +452,72 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			}
 			Expect(stateCount[upgrade.UpgradeStateUpgradeRequired]).To(Equal(2))
 			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(maxParallelUpgrades))
+		})
+		It("UpgradeStateManager should resolve a percentage maxParallelUpgrades against managed nodes", func() {
+			clusterState := upgrade.NewClusterUpgradeState()
+			nodeStates := []*upgrade.NodeUpgradeState{
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+			}
+
+			clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = nodeStates
+
+			// 30% of 5 nodes rounds up to 2.
+			policy := &v1alpha1.DriverUpgradePolicySpec{
+				AutoUpgrade:         true,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.String, StrVal: "30%"},
+			}
+
+			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
+			stateCount := make(map[string]int)
+			for i := range nodeStates {
+				state := getNodeUpgradeState(nodeStates[i].Node)
+				stateCount[state]++
+			}
+			Expect(stateCount[upgrade.UpgradeStateUpgradeRequired]).To(Equal(3))
+			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(2))
+		})
+		It("UpgradeStateManager should resolve a percentage against nodes waiting for maintenance", func() {
+			clusterState := upgrade.NewClusterUpgradeState()
+			nodeStates := []*upgrade.NodeUpgradeState{
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+			}
+			clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = nodeStates
+			for i := 0; i < 4; i++ {
+				clusterState.NodeStates[upgrade.UpgradeStateNodeMaintenanceRequired] = append(
+					clusterState.NodeStates[upgrade.UpgradeStateNodeMaintenanceRequired],
+					&upgrade.NodeUpgradeState{Node: nodeWithUpgradeState(upgrade.UpgradeStateNodeMaintenanceRequired)})
+			}
+
+			// 50% of the 6 managed nodes rounds up to 3, which covers both nodes waiting for an upgrade.
+			// Counting only the states the upgrade flow passes through would give 50% of 2, so one node.
+			policy := &v1alpha1.DriverUpgradePolicySpec{
+				AutoUpgrade:         true,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.String, StrVal: "50%"},
+			}
+
+			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
+			stateCount := make(map[string]int)
+			for i := range nodeStates {
+				stateCount[getNodeUpgradeState(nodeStates[i].Node)]++
+			}
+			Expect(stateCount[upgrade.UpgradeStateCordonRequired]).To(Equal(2))
+		})
+		It("UpgradeStateManager should fail on an invalid maxParallelUpgrades", func() {
+			clusterState := upgrade.NewClusterUpgradeState()
+			clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{
+				{Node: nodeWithUpgradeState(upgrade.UpgradeStateUpgradeRequired)},
+			}
+			policy := &v1alpha1.DriverUpgradePolicySpec{
+				AutoUpgrade:         true,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.String, StrVal: "five"},
+			}
+
+			Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).NotTo(Succeed())
 		})
 		When("a RestartOnlyPredicate is registered", func() {
 			var (
@@ -656,7 +722,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 				}
 				clusterState := upgrade.NewClusterUpgradeState()
 				clusterState.NodeStates[upgrade.UpgradeStateUpgradeRequired] = nodeStates
-				policy := &v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: maxParallelUpgrades}
+				policy := &v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: maxParallelUpgrades}}
 
 				Expect(stateManagerInterface.ApplyState(testCtx, &clusterState, policy)).To(Succeed())
 				stateCount := make(map[string]int)
@@ -685,7 +751,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade:         true,
-				MaxParallelUpgrades: maxParallelUpgrades,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: maxParallelUpgrades},
 				DrainSpec: &v1alpha1.DrainSpec{
 					Enable: true,
 				},
@@ -716,7 +782,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade: true,
 				// Unlimited upgrades
-				MaxParallelUpgrades: 0,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: 0},
 				// Unlimited unavailable
 				MaxUnavailable: &intstr.IntOrString{Type: intstr.String, StrVal: "100%"},
 			}
@@ -745,7 +811,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade: true,
 				// Unlimited upgrades
-				MaxParallelUpgrades: 0,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: 0},
 				MaxUnavailable:      &intstr.IntOrString{Type: intstr.String, StrVal: "50%"},
 			}
 
@@ -788,7 +854,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade: true,
 				// Unlimited upgrades
-				MaxParallelUpgrades: 0,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: 0},
 				MaxUnavailable:      &intstr.IntOrString{Type: intstr.String, StrVal: "50%"},
 			}
 
@@ -848,7 +914,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade:         true,
-				MaxParallelUpgrades: maxParallelUpgrades,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: maxParallelUpgrades},
 				MaxUnavailable:      &intstr.IntOrString{Type: intstr.Int, IntVal: 2},
 			}
 
@@ -880,7 +946,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade:         true,
-				MaxParallelUpgrades: maxParallelUpgrades,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: maxParallelUpgrades},
 				MaxUnavailable:      &intstr.IntOrString{Type: intstr.Int, IntVal: 4},
 				DrainSpec: &v1alpha1.DrainSpec{
 					Enable: true,
@@ -915,7 +981,7 @@ var _ = Describe("UpgradeStateManager tests", func() {
 
 			policy := &v1alpha1.DriverUpgradePolicySpec{
 				AutoUpgrade:         true,
-				MaxParallelUpgrades: maxParallelUpgrades,
+				MaxParallelUpgrades: &intstr.IntOrString{Type: intstr.Int, IntVal: maxParallelUpgrades},
 				MaxUnavailable:      &intstr.IntOrString{Type: intstr.Int, IntVal: 4},
 				DrainSpec: &v1alpha1.DrainSpec{
 					Enable: true,

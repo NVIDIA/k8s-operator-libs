@@ -9,6 +9,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	"github.com/NVIDIA/k8s-operator-libs/api/upgrade/v1alpha1"
 )
 
 func TestGetPodsByDSOwner(t *testing.T) {
@@ -168,4 +171,60 @@ func podNames(pods []corev1.Pod) []string {
 func controllerReference(uid types.UID) metav1.OwnerReference {
 	controller := true
 	return metav1.OwnerReference{UID: uid, Controller: &controller}
+}
+
+func TestGetMaxParallelUpgrades(t *testing.T) {
+	tests := []struct {
+		name       string
+		value      *intstr.IntOrString
+		totalNodes int
+		want       int
+		wantErr    bool
+	}{
+		{name: "unset means unlimited", value: nil, totalNodes: 10, want: 0},
+		{name: "absolute number", value: ptrTo(intstr.FromInt32(3)), totalNodes: 10, want: 3},
+		{name: "zero means unlimited", value: ptrTo(intstr.FromInt32(0)), totalNodes: 10, want: 0},
+		{name: "percentage of managed nodes", value: ptrTo(intstr.FromString("30%")), totalNodes: 10, want: 3},
+		{name: "percentage rounds up", value: ptrTo(intstr.FromString("30%")), totalNodes: 2, want: 1},
+		{name: "full percentage", value: ptrTo(intstr.FromString("100%")), totalNodes: 7, want: 7},
+		{name: "zero percent means unlimited", value: ptrTo(intstr.FromString("0%")), totalNodes: 7, want: 0},
+		{name: "string without percent sign", value: ptrTo(intstr.FromString("5")), totalNodes: 10, wantErr: true},
+		{name: "malformed percentage", value: ptrTo(intstr.FromString("abc%")), totalNodes: 10, wantErr: true},
+		{name: "negative number", value: ptrTo(intstr.FromInt32(-1)), totalNodes: 10, wantErr: true},
+		{name: "negative percentage", value: ptrTo(intstr.FromString("-50%")), totalNodes: 10, wantErr: true},
+		{name: "small negative percentage on a small cluster", value: ptrTo(intstr.FromString("-1%")), totalNodes: 2,
+			wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := &v1alpha1.DriverUpgradePolicySpec{MaxParallelUpgrades: tt.value}
+			got, err := GetMaxParallelUpgrades(policy, tt.totalNodes)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("GetMaxParallelUpgrades() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("GetMaxParallelUpgrades() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func ptrTo[T any](v T) *T {
+	return &v
+}
+
+func TestGetTotalNodesForPercentage(t *testing.T) {
+	state := NewClusterUpgradeState()
+	state.NodeStates[UpgradeStateUpgradeRequired] = []*NodeUpgradeState{{}, {}}
+	state.NodeStates[UpgradeStateDone] = []*NodeUpgradeState{{}}
+	state.NodeStates[UpgradeStateNodeMaintenanceRequired] = []*NodeUpgradeState{{}, {}, {}}
+	state.NodeStates[UpgradeStatePostMaintenanceRequired] = []*NodeUpgradeState{{}}
+
+	m := &CommonUpgradeManagerImpl{}
+	if got, want := m.GetTotalManagedNodes(&state), 3; got != want {
+		t.Fatalf("GetTotalManagedNodes() = %d, want %d", got, want)
+	}
+	if got, want := m.GetTotalNodesForPercentage(&state), 7; got != want {
+		t.Fatalf("GetTotalNodesForPercentage() = %d, want %d", got, want)
+	}
 }
