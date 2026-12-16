@@ -181,6 +181,9 @@ func (m *ClusterUpgradeStateManagerImpl) BuildState(ctx context.Context, namespa
 		// Check if pod is already scheduled to a Node
 		if pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending {
 			m.Log.V(consts.LogLevelDebug).Info("Driver Pod has no NodeName, skipping", "pod", pod.Name)
+			if ownerDaemonSet != nil {
+				upgradeState.unscheduledDriverPods++
+			}
 			continue
 		}
 		nodeState, err := m.buildNodeUpgradeState(ctx, pod, ownerDaemonSet)
@@ -213,6 +216,8 @@ func (m *ClusterUpgradeStateManagerImpl) ApplyState(ctx context.Context,
 		m.Log.V(consts.LogLevelInfo).Info("Driver auto upgrade is disabled, skipping")
 		return nil
 	}
+
+	m.maxParallelUpgrades = upgradePolicy.MaxParallelUpgrades
 
 	m.logNodeStates(currentState)
 
