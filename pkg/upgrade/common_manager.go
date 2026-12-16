@@ -8,8 +8,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -652,8 +654,39 @@ func (m *CommonUpgradeManagerImpl) ProcessPodRestartNodes(
 			"maxParallelUpgrades", m.maxParallelUpgrades)
 	}
 
-	// Create pod restart manager to handle pod restarts
-	return m.PodManager.SchedulePodsRestart(ctx, pods)
+	if err := m.PodManager.SchedulePodsRestart(ctx, pods); err != nil {
+		return err
+	}
+	return m.waitForPodDeletionsInCache(ctx, pods)
+}
+
+func (m *CommonUpgradeManagerImpl) waitForPodDeletionsInCache(ctx context.Context, pods []*corev1.Pod) error {
+	if m.K8sClient == nil {
+		return nil
+	}
+	for _, pod := range pods {
+		err := wait.PollUntilContextTimeout(ctx, pollInterval, pollTimeout, true, func(ctx context.Context) (bool, error) {
+			current := &corev1.Pod{}
+			err := m.K8sClient.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, current)
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if current.UID != pod.UID {
+				return true, nil
+			}
+			return !current.DeletionTimestamp.IsZero(), nil
+		})
+		if wait.Interrupted(err) {
+			err = fmt.Errorf("client did not show deletion of pod %s within %s: %w", pod.Name, pollTimeout, err)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ProcessUpgradeFailedNodes processes UpgradeStateFailed nodes and checks whether the driver pod on the node

@@ -26,6 +26,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -64,9 +66,33 @@ func newPodRestartManager(t *testing.T, maxParallelUpgrades int) (*CommonUpgrade
 	podManager := &recordingPodManager{}
 	return &CommonUpgradeManagerImpl{
 		Log:                 logr.Discard(),
+		K8sClient:           fake.NewClientBuilder().WithScheme(Scheme).Build(),
 		PodManager:          podManager,
 		maxParallelUpgrades: maxParallelUpgrades,
 	}, podManager
+}
+
+type staleReadCacheClient struct {
+	client.Client
+	staleReads int
+}
+
+func (c *staleReadCacheClient) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil
+	}
+	if c.staleReads > 0 {
+		c.staleReads--
+		return nil
+	}
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	return nil
 }
 
 // newOrphanPodRestartState builds PodRestartRequired nodes with orphaned pods, which
@@ -225,6 +251,46 @@ func TestProcessPodRestartNodesKeepsSlotWhileReplacementIsUnscheduled(t *testing
 	}
 	if got := len(podManager.scheduled); got != 0 {
 		t.Fatalf("scheduled %d pod deletions while the replacement waits for a node, want 0", got)
+	}
+}
+
+func TestProcessPodRestartNodesWaitsForDeletionInCache(t *testing.T) {
+	manager, podManager := newPodRestartManager(t, 1)
+	podManager.daemonsetRevision = "new"
+	manager.SafeDriverLoadManager = noopSafeDriverLoadManager{}
+
+	nodeA := newManagedNodeState("node-a", "old", true)
+	nodeB := newManagedNodeState("node-b", "old", true)
+	manager.K8sClient = &staleReadCacheClient{
+		Client: fake.NewClientBuilder().WithScheme(Scheme).WithObjects(nodeA.DriverPod.DeepCopy()).Build(),
+		staleReads: 1,
+	}
+
+	state := NewClusterUpgradeState()
+	state.NodeStates[UpgradeStatePodRestartRequired] = []*NodeUpgradeState{nodeA, nodeB}
+	if err := manager.ProcessPodRestartNodes(context.Background(), &state); err != nil {
+		t.Fatalf("ProcessPodRestartNodes() error = %v", err)
+	}
+	if got := scheduledNames(podManager.scheduled); !slices.Equal(got, []string{"driver-pod-node-a"}) {
+		t.Fatalf("scheduled pods %v, want [driver-pod-node-a]", got)
+	}
+
+	cachedNodeA := *nodeA
+	cachedPod := &corev1.Pod{}
+	err := manager.K8sClient.Get(context.Background(),
+		types.NamespacedName{Namespace: nodeA.DriverPod.Namespace, Name: nodeA.DriverPod.Name}, cachedPod)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	cachedNodeA.DriverPod = cachedPod
+
+	next := NewClusterUpgradeState()
+	next.NodeStates[UpgradeStatePodRestartRequired] = []*NodeUpgradeState{&cachedNodeA, nodeB}
+	if err := manager.ProcessPodRestartNodes(context.Background(), &next); err != nil {
+		t.Fatalf("ProcessPodRestartNodes() error = %v", err)
+	}
+	if got := len(podManager.scheduled); got != 0 {
+		t.Fatalf("scheduled %d pod deletions before the cache showed the first one, want 0", got)
 	}
 }
 
