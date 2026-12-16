@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
@@ -793,6 +794,16 @@ func (m *CommonUpgradeManagerImpl) GetTotalManagedNodes(
 	return totalNodes
 }
 
+// GetTotalNodesForPercentage returns the node count a percentage limit is resolved against.
+// GetTotalManagedNodes leaves out nodes waiting for maintenance, so resolving a percentage
+// against it would shrink the budget while most nodes are in maintenance.
+func (m *CommonUpgradeManagerImpl) GetTotalNodesForPercentage(
+	currentState *ClusterUpgradeState) int {
+	return m.GetTotalManagedNodes(currentState) +
+		len(currentState.NodeStates[UpgradeStateNodeMaintenanceRequired]) +
+		len(currentState.NodeStates[UpgradeStatePostMaintenanceRequired])
+}
+
 // GetUpgradesInProgress returns count of nodes on which upgrade is in progress
 func (m *CommonUpgradeManagerImpl) GetUpgradesInProgress(
 	currentState *ClusterUpgradeState) int {
@@ -806,6 +817,23 @@ func (m *CommonUpgradeManagerImpl) GetUpgradesInProgress(
 func (m *CommonUpgradeManagerImpl) GetUpgradesDone(
 	currentState *ClusterUpgradeState) int {
 	return len(currentState.NodeStates[UpgradeStateDone])
+}
+
+// GetMaxParallelUpgrades resolves MaxParallelUpgrades of the policy against the number of managed nodes.
+// Percentages round up, so a non-zero percentage never collapses into 0, which means unlimited.
+func GetMaxParallelUpgrades(policy *v1alpha1.DriverUpgradePolicySpec, totalNodes int) (int, error) {
+	if policy == nil || policy.MaxParallelUpgrades == nil {
+		return 0, nil
+	}
+	// Check the sign on the unscaled value: rounding up turns a small negative percentage into 0, i.e. unlimited.
+	rawValue, err := intstr.GetScaledValueFromIntOrPercent(policy.MaxParallelUpgrades, 100, false)
+	if err != nil {
+		return 0, fmt.Errorf("invalid maxParallelUpgrades %q: %w", policy.MaxParallelUpgrades.String(), err)
+	}
+	if rawValue < 0 {
+		return 0, fmt.Errorf("maxParallelUpgrades must not be negative, got %q", policy.MaxParallelUpgrades.String())
+	}
+	return intstr.GetScaledValueFromIntOrPercent(policy.MaxParallelUpgrades, totalNodes, true)
 }
 
 // GetUpgradesAvailable returns count of nodes on which upgrade can be done
