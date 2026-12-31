@@ -101,7 +101,7 @@ func (m *DrainManagerImpl) ScheduleNodesDrain(ctx context.Context, drainConfig *
 			logEvent(m.eventRecorder, node, corev1.EventTypeNormal, GetEventReason(), "Scheduling drain of the node")
 
 			m.drainingNodes.Add(node.Name)
-			go func() {
+			go func(node *corev1.Node) {
 				defer m.drainingNodes.Remove(node.Name)
 				err := drain.RunCordonOrUncordon(drainHelper, node, true)
 				if err != nil {
@@ -125,7 +125,7 @@ func (m *DrainManagerImpl) ScheduleNodesDrain(ctx context.Context, drainConfig *
 				logEvent(m.eventRecorder, node, corev1.EventTypeNormal, GetEventReason(), "Successfully drained the node")
 
 				_ = m.nodeUpgradeStateProvider.ChangeNodeUpgradeState(ctx, node, UpgradeStatePodRestartRequired)
-			}()
+			}(node.DeepCopy())
 		} else {
 			m.log.V(consts.LogLevelDebug).Info("Node is already being drained, skipping", "node", node.Name)
 		}
